@@ -431,6 +431,7 @@ class MultibandGedai:
                     wavelet_epochs_data,
                     epochs_fit.info,
                     tmin=epochs_fit.tmin,
+                    proj=False,
                     verbose=False,
                 )
 
@@ -864,6 +865,7 @@ class MultibandGedai:
                 band_epochs_data,
                 raw_fit_info,
                 tmin=0.0,
+                proj=False,
                 verbose=False,
             )
             model.fit_epochs(
@@ -989,6 +991,7 @@ class MultibandGedai:
                 wavelet_epochs_data,
                 epochs_transform.info,
                 tmin=epochs_transform.tmin,
+                proj=False,
                 verbose=False,
             )
             cleaned_wavelet_epochs = wavelet_fit["model"].transform_epochs(

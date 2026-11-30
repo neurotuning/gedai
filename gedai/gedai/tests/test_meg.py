@@ -177,3 +177,44 @@ def test_meg_multiband(meg_mag_raw, meg_ref_cov):
     assert mb.fitted
     clean_raw = mb.transform_raw(meg_mag_raw)
     assert not np.any(np.isnan(clean_raw.get_data()))
+
+
+def test_meg_inactive_proj_ignored_by_default():
+    """Verify inactive SSP projectors are NOT silently applied during fit_raw."""
+    rng = np.random.default_rng(7)
+    n_ch, n_times, sfreq = 12, 3000, 250.0
+    ch_names = [f"MEG{i:04d}" for i in range(n_ch)]
+    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="mag")
+
+    # Correlated spatial signal + an inactive projector spanning top pattern
+    A = rng.standard_normal((n_ch, 5))
+    ref_cov_mat = A @ A.T + 0.1 * np.eye(n_ch)
+    ref_cov = mne.Covariance(
+        data=ref_cov_mat,
+        names=ch_names,
+        bads=[],
+        projs=[],
+        nfree=100,
+    )
+    data = (A @ rng.standard_normal((5, n_times)) + 0.2 * rng.standard_normal((n_ch, n_times))) * 1e-12
+    # Add an inactive SSP vector (active=False) that zeroes out the uniform/top spatial mode
+    vec = np.ones((1, n_ch)) / np.sqrt(n_ch)
+    proj = mne.Projection(
+        kind=mne.io.constants.FIFF.FIFFV_PROJ_ITEM_FIELD,
+        active=False,
+        desc="synthetic_inactive_ssp",
+        data=dict(nrow=1, ncol=n_ch, row_names=None, col_names=ch_names, data=vec),
+    )
+
+    raw_no_proj = mne.io.RawArray(data.copy(), info.copy(), verbose=False)
+    raw_inactive_proj = mne.io.RawArray(data.copy(), info.copy(), verbose=False)
+    raw_inactive_proj.add_proj([proj])
+
+    g1 = Gedai()
+    g1.fit_raw(raw_no_proj, picks="mag", duration=1.0, reference_cov=ref_cov, verbose=False)
+    g2 = Gedai()
+    g2.fit_raw(raw_inactive_proj, picks="mag", duration=1.0, reference_cov=ref_cov, verbose=False)
+
+    assert np.isclose(g1.fit_metrics_["sensai_score"], g2.fit_metrics_["sensai_score"], atol=1e-6)
+    assert np.isclose(g1.fit_metrics_["threshold"], g2.fit_metrics_["threshold"], rtol=1e-6)
+

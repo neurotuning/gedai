@@ -619,6 +619,7 @@ class AdaptiveMultibandGedai:
                 band_epochs_data,
                 raw_fit_info,
                 tmin=0.0,
+                proj=False,
                 verbose=False,
             )
 

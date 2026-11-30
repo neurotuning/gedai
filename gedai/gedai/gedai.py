@@ -726,6 +726,7 @@ class Gedai:
             duration=duration,
             overlap=overlap_seconds,
             reject_by_annotation=reject_by_annotation,
+            proj=False,
             preload=True,
             verbose=False,
         )
@@ -808,7 +809,7 @@ class Gedai:
                 )
             else:
                 ep_arr = band_data[np.newaxis, :, :]
-            epochs_band = mne.EpochsArray(ep_arr, info, tmin=0.0, verbose=False)
+            epochs_band = mne.EpochsArray(ep_arr, info, tmin=0.0, proj=False, verbose=False)
             self.fit_epochs(
                 epochs_band,
                 picks="all",
