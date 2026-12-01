@@ -32,6 +32,11 @@ from ..metrics.enova import (
     compute_enova_per_channel,
     compute_enova_per_epoch,
 )
+from ._shield import (
+    precompute_spatial_shield_bases,
+    reconstruct_epoch_artifact_with_shield,
+    shrink_epoch_covariance,
+)
 from ..sensai.sensai import (
     _artifact_mask,
     _compute_default_n_pc,
@@ -229,8 +234,10 @@ class Gedai:
     def __init__(
         self,
         engine: str = "auto",
+        spatial_shield: bool = True,
     ):
         self.engine = ensure_engine(engine)
+        self.spatial_shield = bool(spatial_shield)
         self.fitted = False
         self._fit = None
         self._info = None
@@ -256,10 +263,11 @@ class Gedai:
         self._ref_spec = None
         self._reference_cov_arg = "leadfield"
         self._smoothing_window = None
+        self._noise_multiplier_override = None
 
     def _clone_unfitted(self):
         """Return an unfitted clone with the same initialization settings."""
-        return Gedai(engine=self.engine)
+        return Gedai(engine=self.engine, spatial_shield=self.spatial_shield)
 
     def _check_fit(self):
         """Check if the Gedai is fitted."""
@@ -433,22 +441,26 @@ class Gedai:
             float(sensai_bounds[0]),
             float(sensai_bounds[1]),
         )
-        z3_scale = strength_to_z3_scale(resolved_strength)
-        _, ref_evecs = eigh(reference_cov_arr)
-        template = ref_evecs[:, ::-1][:, :resolved_n_pc]
-        m_eff, *_ = compute_z3_noise_multiplier(
-            all_eval,
-            all_evec,
-            reference_cov_arr,
-            template,
-            resolved_n_pc,
-            min_threshold=min_sensai_threshold,
-            epoch_samples=data.shape[-1],
-        )
-        resolved_noise_multiplier = float(z3_scale * m_eff)
+        nm_override = getattr(self, "_noise_multiplier_override", None)
+        if nm_override is not None:
+            resolved_noise_multiplier = float(nm_override)
+        else:
+            z3_scale = strength_to_z3_scale(resolved_strength)
+            _, ref_evecs = eigh(reference_cov_arr)
+            template = ref_evecs[:, ::-1][:, :resolved_n_pc]
+            m_eff, *_ = compute_z3_noise_multiplier(
+                all_eval,
+                all_evec,
+                reference_cov_arr,
+                template,
+                resolved_n_pc,
+                min_threshold=min_sensai_threshold,
+                epoch_samples=data.shape[-1],
+            )
+            resolved_noise_multiplier = float(z3_scale * m_eff)
 
         fit_epochs = mne.EpochsArray(
-            data, epochs_fit.info, tmin=epochs.tmin, verbose=False
+            data, epochs_fit.info, tmin=epochs.tmin, proj=False, verbose=False
         )
         step = 0.1
 
@@ -1189,26 +1201,63 @@ class Gedai:
         threshold = self._fit["threshold"]
         cleaned_epochs_data = np.zeros_like(data)
 
+        sig_type = self._signal_type or _detect_signal_type(epochs_transform.info)
+        enable_shield = getattr(self, "spatial_shield", True) and (
+            sig_type in ("eeg", "meg")
+        )
         resolved_engine = ensure_engine(engine) if engine is not None else self.engine
         if resolved_engine == "torch":
             cleaned_epochs_data, _ = clean_epochs_batched_torch(
                 data,
                 reference_cov,
                 threshold=threshold,
+                spatial_shield=enable_shield,
+                signal_type=sig_type,
             )
         elif n_jobs == 1:
+            use_shield = enable_shield and (reference_cov.shape[0] >= 8)
+            v6, v9 = (
+                precompute_spatial_shield_bases(reference_cov)
+                if use_shield
+                else (None, None)
+            )
             for e, epoch_data in enumerate(data):
-                cleaned_epochs_data[e] = _process_single_epoch(
-                    epoch_data,
-                    reference_cov,
-                    threshold=threshold,
-                )
+                if use_shield:
+                    cleaned_epochs_data[e] = _process_single_epoch(
+                        epoch_data,
+                        reference_cov,
+                        threshold=threshold,
+                        spatial_shield=True,
+                        v6=v6,
+                        v9=v9,
+                    )
+                else:
+                    cleaned_epochs_data[e] = _process_single_epoch(
+                        epoch_data,
+                        reference_cov,
+                        threshold=threshold,
+                    )
         else:
+            use_shield = enable_shield and (reference_cov.shape[0] >= 8)
+            v6, v9 = (
+                precompute_spatial_shield_bases(reference_cov)
+                if use_shield
+                else (None, None)
+            )
             parallel, p_fun, _ = parallel_func(
                 _process_single_epoch, n_jobs, total=len(data), verbose=verbose
             )
             cleaned_epochs_list = parallel(
                 p_fun(
+                    epoch_data,
+                    reference_cov,
+                    threshold=threshold,
+                    spatial_shield=True,
+                    v6=v6,
+                    v9=v9,
+                )
+                if use_shield
+                else p_fun(
                     epoch_data,
                     reference_cov,
                     threshold=threshold,
@@ -1345,6 +1394,10 @@ class Gedai:
             raw_data.shape[1], sfreq, epoch_duration
         )
 
+        sig_type = self._signal_type or _detect_signal_type(raw_transform.info)
+        enable_shield = getattr(self, "spatial_shield", True) and (
+            sig_type in ("eeg", "meg")
+        )
         # Fast dual-stream continuous broadband cleaning
         clean_data, noise_data = _clean_continuous_dual_stream(
             raw_data,
@@ -1354,6 +1407,8 @@ class Gedai:
             threshold=thresh1,
             threshold_stream2=thresh2,
             engine=current_engine,
+            spatial_shield=enable_shield,
+            signal_type=sig_type,
         )
 
         enova_ep = None
@@ -1578,6 +1633,9 @@ def _process_single_epoch(
     epoch_data,
     reference_cov,
     threshold=None,
+    spatial_shield: bool = True,
+    v6: np.ndarray | None = None,
+    v9: np.ndarray | None = None,
 ):
     """Process a single epoch for cleaning using direct reference covariance projection.
 
@@ -1598,23 +1656,39 @@ def _process_single_epoch(
     if threshold is None:
         raise ValueError("threshold must be provided for deartifacting.")
 
-    covariance = np.cov(epoch_data)
+    ep_d = np.asarray(epoch_data, dtype=np.float64)
+    ref_d = 0.5 * (
+        np.asarray(reference_cov, dtype=np.float64)
+        + np.asarray(reference_cov, dtype=np.float64).T
+    )
+    # Normalize both epoch and reference_cov by sqrt(mean diag(ref_cov)) so GEVD & shield are strictly O(1)
+    n_ch = ref_d.shape[0]
+    ref_scale = float(np.trace(ref_d)) / n_ch
+    if np.isfinite(ref_scale) and ref_scale > 0.0:
+        amp_scale = float(np.sqrt(ref_scale))
+        ep_u = ep_d / amp_scale
+        ref_u = ref_d / ref_scale
+    else:
+        amp_scale = 1.0
+        ep_u = ep_d
+        ref_u = ref_d
+
+    covariance = shrink_epoch_covariance(np.cov(ep_u), ref_u)
     eigenvalues, eigenvectors = _scale_invariant_eigh(
-        covariance, reference_cov, check_finite=True
+        covariance, ref_u, check_finite=True
     )
 
-    eigvecs_filtered = eigenvectors.copy()
-    signal_mask = ~_artifact_mask(eigenvalues, threshold)
-    eigvecs_filtered[:, signal_mask] = 0
-
-    # Direct Regularized Reference Covariance Projection:
-    # Since V^T * C_ref * V = I, the inverse transpose (spatial maps) is C_ref * V.
-    # Therefore, artifact projection is: C_ref * V_art * (V_art^T * X)
-    artifact_tc = eigvecs_filtered.T @ epoch_data
-    artefact_data = reference_cov @ (eigvecs_filtered @ artifact_tc)
-    cleaned_epoch = epoch_data - artefact_data
-
-    return cleaned_epoch
+    artefact_u = reconstruct_epoch_artifact_with_shield(
+        ep_u,
+        eigenvalues,
+        eigenvectors,
+        ref_u,
+        float(threshold),
+        v6=v6,
+        v9=v9,
+        enable_spatial_shield=bool(spatial_shield),
+    )
+    return ep_d - artefact_u * amp_scale
 
 
 def _clean_continuous_dual_stream(
@@ -1625,6 +1699,8 @@ def _clean_continuous_dual_stream(
     threshold: float | np.ndarray | None = None,
     engine: str = "numpy",
     threshold_stream2: np.ndarray | None = None,
+    spatial_shield: bool = True,
+    signal_type: str = "eeg",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Clean continuous multi-channel data using dual-stream epoching with 50% shift.
 
@@ -1690,6 +1766,14 @@ def _clean_continuous_dual_stream(
         stream2 = None
 
     cw = create_cosine_weights(epoch_samples)
+    enable_shield = (
+        bool(spatial_shield)
+        and (str(signal_type).lower() in ("eeg", "meg"))
+        and (n_ch >= 8)
+    )
+    v6, v9 = (
+        precompute_spatial_shield_bases(reference_cov) if enable_shield else (None, None)
+    )
 
     def _process_stream(stream, stream_thresh):
         if resolved_engine == "torch":
@@ -1698,6 +1782,8 @@ def _clean_continuous_dual_stream(
                 reference_cov,
                 threshold=stream_thresh,
                 cosine_weights=cw,
+                spatial_shield=enable_shield,
+                signal_type=signal_type,
             )
         n_ep = len(stream)
         thresh_arr = np.asarray(stream_thresh, dtype=np.float64)
@@ -1708,7 +1794,14 @@ def _clean_continuous_dual_stream(
         for i in range(n_ep):
             ep = stream[i].astype(np.float64)
             t_i = float(thresh_arr[i]) if is_per_epoch else float(thresh_arr)
-            c = _process_single_epoch(ep, reference_cov, t_i)
+            c = _process_single_epoch(
+                ep,
+                reference_cov,
+                t_i,
+                spatial_shield=enable_shield,
+                v6=v6,
+                v9=v9,
+            )
             n = ep - c
             if i == 0:
                 c[:, half:] *= cw[half:]

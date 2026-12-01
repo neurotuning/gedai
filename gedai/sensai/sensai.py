@@ -221,12 +221,23 @@ def _precompute_gevd(
     centered = epochs_data - epochs_data.mean(axis=-1, keepdims=True)
     all_covs = np.einsum("eij,ekj->eik", centered, centered)
     all_covs *= 1.0 / (n_times - 1)
+    ref_sym = 0.5 * (np.asarray(reference_cov, dtype=np.float64) + np.asarray(reference_cov, dtype=np.float64).T)
+    ref_scale = float(np.trace(ref_sym)) / n_ch
+    if np.isfinite(ref_scale) and ref_scale > 0.0:
+        ref_u = ref_sym / ref_scale
+    else:
+        ref_scale = 1.0
+        ref_u = ref_sym
     for i in range(n_ep):
+        c_ep = 0.5 * (all_covs[i] + all_covs[i].T) / ref_scale
+        c_tr = float(np.trace(c_ep)) / n_ch
+        if c_tr > 0.0:
+            c_ep = (1.0 - 1e-9) * c_ep + (1e-9 * c_tr) * ref_u
         evals, evecs = _scale_invariant_eigh(
-            all_covs[i], reference_cov, check_finite=False
+            c_ep, ref_u, check_finite=False
         )
         all_eval[i] = evals
-        all_evec[i] = evecs
+        all_evec[i] = evecs / np.sqrt(ref_scale)
 
     return all_eval, all_evec
 
@@ -254,11 +265,12 @@ def _sensai_score_loop(
         basis, _ = np.linalg.qr(Y2)
         return abs(float(np.linalg.det(basis[:, :n_pc].T @ template)))
 
+    tiny = float(np.finfo(np.float64).tiny)
     for e in range(n_ep):
         evals_e = abs_evals[e]
         VR_e = all_VR[e]
         max_eval = float(np.max(evals_e)) if len(evals_e) > 0 else 0.0
-        valid_mask = evals_e > (1e-12 * max_eval)
+        valid_mask = evals_e > max(1e-7 * max_eval, tiny)
 
         bad_mask = _artifact_mask(evals_e, threshold) & valid_mask
         num_bad = int(np.sum(bad_mask))
@@ -300,8 +312,9 @@ def _sensai_score_torch(
     import torch
 
     n_ep, n_ch = abs_evals_t.shape
+    tiny = float(np.finfo(np.float64).tiny)
     max_eval = abs_evals_t.max(dim=1, keepdim=True).values
-    valid_mask = abs_evals_t > (1e-12 * max_eval)
+    valid_mask = abs_evals_t > torch.clamp(1e-7 * max_eval, min=tiny)
 
     # --- Clean signal subspace ---
     at_threshold = torch.abs(abs_evals_t - threshold) <= abs(threshold) * 1e-12
@@ -886,8 +899,9 @@ def _sensai_optimize(
         T1 = (105.0 - float(sv)) / 100.0
         eigen_threshold = float(np.exp(T1 * p_val - 100.0))
 
+        tiny = float(np.finfo(np.float64).tiny)
         cur_mask = _artifact_mask(abs_evals, eigen_threshold) & (
-            abs_evals > (1e-12 * np.max(abs_evals, axis=1, keepdims=True))
+            abs_evals > np.maximum(1e-7 * np.max(abs_evals, axis=1, keepdims=True), tiny)
         )
         if prev_mask is not None and np.array_equal(cur_mask, prev_mask):
             score, sig_sim, noi_sim = prev_vals
@@ -915,7 +929,7 @@ def _sensai_optimize(
                 sig_sim = float(np.mean(sig_sims) * 100.0)
                 noi_sim = float(np.mean(noi_sims) * 100.0)
 
-            score = float(sig_sim - (noise_multiplier * noi_sim))
+            score = float(round(float(sig_sim - (noise_multiplier * noi_sim)) * 1e10) * 1e-10)
             prev_mask = cur_mask
             prev_vals = (score, sig_sim, noi_sim)
 

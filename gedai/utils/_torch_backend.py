@@ -129,12 +129,30 @@ def precompute_gevd_torch(
 
     x = torch.from_numpy(epochs_data).to(torch.float64)
     b = torch.from_numpy(reference_cov).to(torch.float64)
+    b_sym = 0.5 * (b + b.mT)
+    ref_scale = float(torch.trace(b_sym).item()) / float(n_ch)
+    if np.isfinite(ref_scale) and ref_scale > 0.0:
+        b_u = b_sym / ref_scale
+        x_u = x / float(np.sqrt(ref_scale))
+    else:
+        ref_scale = 1.0
+        b_u = b_sym
+        x_u = x
 
-    # Vectorized batch covariance
-    x_centered = x - x.mean(dim=-1, keepdim=True)
+    # Vectorized batch covariance + 1e-9 reference shrinkage (GEDAI_per_band.m)
+    x_centered = x_u - x_u.mean(dim=-1, keepdim=True)
     covs = torch.bmm(x_centered, x_centered.mT) / (n_times - 1)
+    covs = 0.5 * (covs + covs.mT)
+    c_tr = torch.diagonal(covs, dim1=-2, dim2=-1).sum(dim=-1) / float(n_ch)
+    shrink_mask = (c_tr > 0.0).view(-1, 1, 1)
+    covs = torch.where(
+        shrink_mask,
+        (1.0 - 1e-9) * covs + (1e-9 * c_tr.view(-1, 1, 1)) * b_u,
+        covs,
+    )
 
-    evals, evecs = robust_cholesky_gevd(covs, b)
+    evals, evecs = robust_cholesky_gevd(covs, b_u)
+    evecs = evecs / float(np.sqrt(ref_scale))
 
     return evals.cpu().numpy(), evecs.cpu().numpy()
 
@@ -143,6 +161,8 @@ def clean_epochs_batched_torch(
     epochs_data: np.ndarray,
     reference_cov: np.ndarray,
     threshold: float | np.ndarray | None = None,
+    spatial_shield: bool = True,
+    signal_type: str = "eeg",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Process all epochs in a single batched tensor pass on PyTorch CPU.
 
@@ -164,17 +184,37 @@ def clean_epochs_batched_torch(
 
     x = torch.from_numpy(epochs_data).to(torch.float64)
     b = torch.from_numpy(reference_cov).to(torch.float64)
+    n_ch = x.shape[1]
     n_times = x.shape[-1]
 
-    # Vectorized batch covariance
-    x_centered = x - x.mean(dim=-1, keepdim=True)
+    b_sym = 0.5 * (b + b.mT)
+    ref_scale = float(torch.trace(b_sym).item()) / float(n_ch)
+    if np.isfinite(ref_scale) and ref_scale > 0.0:
+        amp_scale = float(np.sqrt(ref_scale))
+        b_u = b_sym / ref_scale
+        x_u = x / amp_scale
+    else:
+        amp_scale = 1.0
+        b_u = b_sym
+        x_u = x
+
+    # Vectorized batch covariance + 1e-9 reference shrinkage (GEDAI_per_band.m)
+    x_centered = x_u - x_u.mean(dim=-1, keepdim=True)
     covs = torch.bmm(x_centered, x_centered.mT) / max(1, n_times - 1)
+    covs = 0.5 * (covs + covs.mT)
+    c_tr = torch.diagonal(covs, dim1=-2, dim2=-1).sum(dim=-1) / float(n_ch)
+    shrink_mask = (c_tr > 0.0).view(-1, 1, 1)
+    covs = torch.where(
+        shrink_mask,
+        (1.0 - 1e-9) * covs + (1e-9 * c_tr.view(-1, 1, 1)) * b_u,
+        covs,
+    )
 
     # Batched GEVD
     if threshold is None:
         raise ValueError("threshold must be provided for deartifacting.")
 
-    evals, evecs = robust_cholesky_gevd(covs, b)
+    evals, evecs = robust_cholesky_gevd(covs, b_u)
     abs_evals = torch.abs(evals)
     thresh_arr = np.asarray(threshold, dtype=np.float64)
     if thresh_arr.ndim == 0:
@@ -191,8 +231,45 @@ def clean_epochs_batched_torch(
             .unsqueeze(1)
         )
     at_threshold = torch.abs(abs_evals - thresh_t) <= torch.abs(thresh_t) * 1e-12
-    signal_mask = ~((abs_evals >= thresh_t) | at_threshold)
+    bad_mask = (abs_evals >= thresh_t) | at_threshold
 
+    enable_shield = (
+        bool(spatial_shield)
+        and (str(signal_type).lower() in ("eeg", "meg"))
+        and (n_ch >= 8)
+    )
+    if enable_shield:
+        from ..gedai._shield import (
+            precompute_spatial_shield_bases,
+            reconstruct_epoch_artifact_with_shield,
+        )
+
+        ref_u_np = b_u.cpu().numpy()
+        v6, v9 = precompute_spatial_shield_bases(ref_u_np)
+        bad_ep_indices = torch.nonzero(bad_mask.any(dim=1), as_tuple=False).flatten().tolist()
+        ep_u_np = x_u.cpu().numpy()
+        artefact_u_np = np.zeros_like(ep_u_np, dtype=np.float64)
+        if bad_ep_indices:
+            ev_np = evals.cpu().numpy()
+            evec_np = evecs.cpu().numpy()
+            is_per_epoch = thresh_arr.ndim > 0
+            for e in bad_ep_indices:
+                thr_e = float(thresh_arr[e]) if is_per_epoch else float(thresh_arr)
+                artefact_u_np[e] = reconstruct_epoch_artifact_with_shield(
+                    ep_u_np[e],
+                    ev_np[e],
+                    evec_np[e],
+                    ref_u_np,
+                    thr_e,
+                    v6=v6,
+                    v9=v9,
+                    enable_spatial_shield=True,
+                )
+        artefact_np = artefact_u_np * amp_scale
+        cleaned_np = np.asarray(epochs_data, dtype=np.float64) - artefact_np
+        return cleaned_np, artefact_np
+
+    signal_mask = ~bad_mask
     evecs_filtered = torch.where(
         signal_mask.unsqueeze(1), torch.zeros_like(evecs), evecs
     )
@@ -200,9 +277,10 @@ def clean_epochs_batched_torch(
     # Direct Regularized Reference Covariance Projection:
     # artifact_tc = V_art.T @ X
     # artefact_data = C_ref @ V_art @ artifact_tc
-    artifact_tc = torch.bmm(evecs_filtered.mT, x)
+    artifact_tc = torch.bmm(evecs_filtered.mT, x_u)
     rec = torch.bmm(evecs_filtered, artifact_tc)
-    artefact_data = torch.matmul(b, rec)
+    artefact_u = torch.matmul(b_u, rec)
+    artefact_data = artefact_u * amp_scale
     cleaned_epochs = x - artefact_data
 
     return cleaned_epochs.cpu().numpy(), artefact_data.cpu().numpy()
@@ -213,6 +291,8 @@ def clean_continuous_stream_torch(
     reference_cov: np.ndarray,
     threshold: float | None = None,
     cosine_weights: np.ndarray | None = None,
+    spatial_shield: bool = True,
+    signal_type: str = "eeg",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Clean segmented continuous stream in PyTorch with cosine windowing.
 
@@ -234,7 +314,11 @@ def clean_continuous_stream_torch(
     half = epoch_samples // 2
 
     clean, noise = clean_epochs_batched_torch(
-        stream, reference_cov, threshold=threshold
+        stream,
+        reference_cov,
+        threshold=threshold,
+        spatial_shield=spatial_shield,
+        signal_type=signal_type,
     )
 
     clean_t = torch.from_numpy(clean).to(torch.float64)

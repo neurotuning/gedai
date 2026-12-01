@@ -38,6 +38,7 @@ from ..wavelet.transform import (
     _modwt_haar_single_band,
     compute_wavelet_level,
 )
+from ._band_z3 import compute_band_z3_scales
 from .gedai import (
     Gedai,
     _check_bad_epoch_threshold,
@@ -164,6 +165,8 @@ class AdaptiveMultibandGedai:
         cycles_per_wavelet=10,
         broadband_pass=True,
         engine="auto",
+        spatial_shield: bool = True,
+        band_z3_adapt: bool = True,
     ):
         if wavelet_level != "auto":
             _check_type(wavelet_level, (int,), "wavelet_level")
@@ -176,6 +179,8 @@ class AdaptiveMultibandGedai:
         self.cycles_per_wavelet = cycles_per_wavelet
         self.broadband_pass = broadband_pass
         self.engine = ensure_engine(engine)
+        self.spatial_shield = bool(spatial_shield)
+        self.band_z3_adapt = bool(band_z3_adapt)
 
         self.fitted = False
         self._info = None
@@ -216,6 +221,8 @@ class AdaptiveMultibandGedai:
             cycles_per_wavelet=self.cycles_per_wavelet,
             broadband_pass=self.broadband_pass,
             engine=self.engine,
+            spatial_shield=self.spatial_shield,
+            band_z3_adapt=self.band_z3_adapt,
         )
 
     @property
@@ -333,7 +340,7 @@ class AdaptiveMultibandGedai:
                     reject_by_annotation=reject_by_annotation,
                     reference_cov=reference_cov,
                     sensai_method=sensai_method,
-                    strength=resolved_strength,
+                    strength=strength,
                     sensai_tol=sensai_tol,
                     wavelet_low_cutoff=wavelet_low_cutoff,
                     n_pc=n_pc,
@@ -411,8 +418,31 @@ class AdaptiveMultibandGedai:
             n_times=raw_fit.n_times,
         )
 
-        # Broadband pre-cleaning pass if requested
+        # Continuous band-local Z3 & subspace adaptation (GEDAI_compute_band_z3_scales)
         signal_type = _detect_signal_type(raw_fit.info)
+        band_z3_info = (
+            compute_band_z3_scales(
+                raw_fit.get_data(verbose=False),
+                sfreq=sfreq,
+                ref_cov=cov.data,
+                strength=strength,
+                signal_type=signal_type,
+                actual_wavelet_level=actual_wavelet_level,
+                wavelet_parameters=wavelet_parameters,
+                wavelet_low_cutoff=wavelet_low_cutoff,
+                engine=current_engine,
+            )
+            if self.band_z3_adapt
+            else None
+        )
+        bb_strength = (
+            band_z3_info["bb_strength"] if band_z3_info is not None else resolved_strength
+        )
+        bb_nm_override = (
+            band_z3_info["bb_nm_override"] if band_z3_info is not None else None
+        )
+
+        # Broadband pre-cleaning pass if requested
         bb_bounds = (-4.0, 8.0) if signal_type == "meg" else (-4.0, 12.0)
         if self.broadband_pass:
             logger.info("Running broadband GEDAI pass...")
@@ -422,7 +452,10 @@ class AdaptiveMultibandGedai:
                 int(np.ceil(k_mult * len(raw_fit.ch_names))), raw_fit.n_times
             )
             broadband_duration = max(broadband_duration, min_bb_samples / sfreq)
-            broadband_model = Gedai(engine=current_engine)
+            broadband_model = Gedai(
+                engine=current_engine, spatial_shield=self.spatial_shield
+            )
+            broadband_model._noise_multiplier_override = bb_nm_override
             broadband_model.fit_raw(
                 raw_fit,
                 picks="all",
@@ -431,7 +464,7 @@ class AdaptiveMultibandGedai:
                 reject_by_annotation=reject_by_annotation,
                 reference_cov=cov.copy(),
                 sensai_method=sensai_method,
-                strength=resolved_strength,
+                strength=bb_strength,
                 sensai_bounds=bb_bounds,
                 sensai_tol=sensai_tol,
                 highpass_prefilter=None,
@@ -450,6 +483,23 @@ class AdaptiveMultibandGedai:
 
         raw_data_fit = raw_for_multiband.get_data(verbose=False)
 
+        def _band_strength(p):
+            if band_z3_info is not None:
+                return band_z3_info["band_strengths"].get(
+                    int(p["band_index"]), resolved_strength
+                )
+            return resolved_strength
+
+        def _band_nm(p):
+            if band_z3_info is not None:
+                return band_z3_info["band_nm_overrides"].get(int(p["band_index"]))
+            return None
+
+        def _band_cached(p):
+            if band_z3_info is not None and not self.broadband_pass:
+                return band_z3_info["band_cache"].get(int(p["band_index"]))
+            return None
+
         if n_jobs == 1 or len(wavelet_parameters) <= 1:
             wavelets_fits = [
                 self._fit_wavelet_band(
@@ -462,10 +512,12 @@ class AdaptiveMultibandGedai:
                     wavelet_low_cutoff,
                     cov,
                     sensai_method,
-                    resolved_strength,
+                    _band_strength(p),
                     sensai_tol=sensai_tol,
                     n_pc=n_pc,
                     smoothing_window=resolved_smooth,
+                    nm_override=_band_nm(p),
+                    precomputed_band_data=_band_cached(p),
                 )
                 for p in wavelet_parameters
             ]
@@ -481,10 +533,12 @@ class AdaptiveMultibandGedai:
                     wavelet_low_cutoff,
                     cov,
                     sensai_method,
-                    resolved_strength,
+                    _band_strength(p),
                     sensai_tol=sensai_tol,
                     n_pc=n_pc,
                     smoothing_window=resolved_smooth,
+                    nm_override=_band_nm(p),
+                    precomputed_band_data=_band_cached(p),
                 )
                 for p in wavelet_parameters
             )
@@ -513,6 +567,15 @@ class AdaptiveMultibandGedai:
         self.fit_metrics_ = {
             "sensai_score": float(np.mean(sensai_scores)) if sensai_scores else 0.0,
             "wavelets_fits": wavelets_fits,
+            "band_z3_info": (
+                {
+                    k: v
+                    for k, v in band_z3_info.items()
+                    if k != "band_cache"
+                }
+                if band_z3_info is not None
+                else None
+            ),
         }
         self._on_bad_channel = on_bad_channel
         self._bad_channel_threshold = None
@@ -548,6 +611,8 @@ class AdaptiveMultibandGedai:
         n_pc="auto",
         engine=None,
         smoothing_window=None,
+        nm_override=None,
+        precomputed_band_data=None,
     ):
         """Fit a single adaptive wavelet band model."""
         current_engine = ensure_engine(engine) if engine is not None else self.engine
@@ -570,9 +635,12 @@ class AdaptiveMultibandGedai:
                 "band_data": None,
             }
 
-        band_data = _modwt_haar_single_band(
-            raw_data_fit.T, actual_wavelet_level, w, engine=current_engine
-        )
+        if precomputed_band_data is not None:
+            band_data = precomputed_band_data
+        else:
+            band_data = _modwt_haar_single_band(
+                raw_data_fit.T, actual_wavelet_level, w, engine=current_engine
+            )
 
         epoch_samples = wavelet_parameter["n_samples"]
         if epoch_samples % 2 != 0:
@@ -588,8 +656,9 @@ class AdaptiveMultibandGedai:
         max_thresh = 8.0 if signal_type == "meg" else 12.0
         band_bounds = (min_thresh, max_thresh)
 
-        model = Gedai(engine=current_engine)
+        model = Gedai(engine=current_engine, spatial_shield=self.spatial_shield)
         model._is_wavelet_band = True
+        model._noise_multiplier_override = nm_override
         if smoothing_window is not None:
             model._fit_continuous_band_array(
                 band_data,
@@ -874,6 +943,13 @@ class AdaptiveMultibandGedai:
             if wavelet_fit["model"] is not None
             else self._reference_cov.data
         )
+        wf_model = wavelet_fit["model"]
+        sig_type = (
+            wf_model._signal_type if wf_model is not None else None
+        ) or _detect_signal_type(self._info)
+        enable_shield = getattr(self, "spatial_shield", True) and (
+            sig_type in ("eeg", "meg")
+        )
         clean_band, noise_band = _clean_continuous_dual_stream(
             band_data,
             sfreq=sfreq,
@@ -882,6 +958,8 @@ class AdaptiveMultibandGedai:
             threshold=thresh1,
             threshold_stream2=thresh2,
             engine=current_engine,
+            spatial_shield=enable_shield,
+            signal_type=sig_type,
         )
         if not compute_metrics:
             return clean_band, 0.0, 0.0

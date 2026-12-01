@@ -166,6 +166,7 @@ class MultibandGedai:
         wavelet_level="auto",
         broadband_pass=True,
         engine="auto",
+        spatial_shield: bool = True,
     ):
         if wavelet_level != "auto":
             _check_type(wavelet_level, (int,), "wavelet_level")
@@ -175,6 +176,7 @@ class MultibandGedai:
         self._wavelet_level = wavelet_level
         self.broadband_pass = broadband_pass
         self.engine = ensure_engine(engine)
+        self.spatial_shield = bool(spatial_shield)
 
         self.fitted = False
         self._info = None
@@ -207,6 +209,7 @@ class MultibandGedai:
             wavelet_level=self._wavelet_level,
             broadband_pass=self.broadband_pass,
             engine=self.engine,
+            spatial_shield=self.spatial_shield,
         )
 
     @property
@@ -368,7 +371,9 @@ class MultibandGedai:
             signal_type = _detect_signal_type(epochs_fit.info)
             bb_bounds = (-4.0, 8.0) if signal_type == "meg" else (-4.0, 12.0)
             logger.info("Running broadband GEDAI pre-cleaning pass on epochs...")
-            broadband_model = Gedai(engine=current_engine)
+            broadband_model = Gedai(
+                engine=current_engine, spatial_shield=self.spatial_shield
+            )
             broadband_model.fit_epochs(
                 epochs_fit,
                 picks="all",
@@ -435,7 +440,7 @@ class MultibandGedai:
                     verbose=False,
                 )
 
-                model = Gedai(engine=current_engine)
+                model = Gedai(engine=current_engine, spatial_shield=self.spatial_shield)
                 model._is_wavelet_band = True
                 model.fit_epochs(
                     wavelet_epochs,
@@ -680,7 +685,9 @@ class MultibandGedai:
         bb_bounds = (-4.0, 8.0) if signal_type == "meg" else (-4.0, 12.0)
         if self.broadband_pass:
             logger.info("Running broadband GEDAI pass...")
-            broadband_model = Gedai(engine=current_engine)
+            broadband_model = Gedai(
+                engine=current_engine, spatial_shield=self.spatial_shield
+            )
             broadband_model.fit_raw(
                 raw_fit,
                 picks="all",
@@ -1251,6 +1258,14 @@ class MultibandGedai:
             if wavelet_fit["model"] is not None
             else self._reference_cov.data
         )
+        sig_type = (
+            wavelet_fit["model"]._signal_type
+            if wavelet_fit["model"] is not None
+            else None
+        ) or _detect_signal_type(self._info)
+        enable_shield = getattr(self, "spatial_shield", True) and (
+            sig_type in ("eeg", "meg")
+        )
         clean_band, noise_band = _clean_continuous_dual_stream(
             band_data,
             sfreq=sfreq,
@@ -1259,6 +1274,8 @@ class MultibandGedai:
             threshold=thresh1,
             threshold_stream2=thresh2,
             engine=current_engine,
+            spatial_shield=enable_shield,
+            signal_type=sig_type,
         )
         if not compute_metrics:
             return clean_band, 0.0, 0.0
