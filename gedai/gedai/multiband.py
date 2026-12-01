@@ -43,6 +43,7 @@ from ..wavelet.transform import (
     epochs_to_wavelet,
     get_modwt_band_limits,
 )
+from ._shield import build_dipole_shield
 from .gedai import (
     Gedai,
     _check_bad_epoch_threshold,
@@ -201,6 +202,7 @@ class MultibandGedai:
         self._ref_spec = None
         self._reference_cov_arg = "leadfield"
         self._smoothing_window = None
+        self._dipole_shield = None
 
     def _clone_unfitted(self):
         """Return an unfitted clone with the same initialization settings."""
@@ -367,13 +369,28 @@ class MultibandGedai:
         self._actual_wavelet_level = actual_wavelet_level
 
         # Broadband pre-cleaning pass if requested
+        signal_type_ep = _detect_signal_type(epochs_fit.info)
+        dipole_shield = (
+            build_dipole_shield(
+                ref_spec.get("gain_full"),
+                epochs_fit.info,
+                cov.data,
+                signal_type=signal_type_ep,
+                reference_mode=ref_spec["mode"],
+                ref_spec=ref_spec,
+            )
+            if self.spatial_shield and signal_type_ep == "eeg"
+            else None
+        )
+        self._dipole_shield = dipole_shield
         if self.broadband_pass:
-            signal_type = _detect_signal_type(epochs_fit.info)
+            signal_type = signal_type_ep
             bb_bounds = (-4.0, 8.0) if signal_type == "meg" else (-4.0, 12.0)
             logger.info("Running broadband GEDAI pre-cleaning pass on epochs...")
             broadband_model = Gedai(
                 engine=current_engine, spatial_shield=self.spatial_shield
             )
+            broadband_model._dipole_shield = dipole_shield
             broadband_model.fit_epochs(
                 epochs_fit,
                 picks="all",
@@ -442,6 +459,7 @@ class MultibandGedai:
 
                 model = Gedai(engine=current_engine, spatial_shield=self.spatial_shield)
                 model._is_wavelet_band = True
+                model._dipole_shield = dipole_shield
                 model.fit_epochs(
                     wavelet_epochs,
                     picks="all",
@@ -682,12 +700,26 @@ class MultibandGedai:
 
         # Broadband pre-cleaning pass if requested
         signal_type = _detect_signal_type(raw_fit.info)
+        dipole_shield = (
+            build_dipole_shield(
+                ref_spec.get("gain_full"),
+                raw_fit.info,
+                cov.data,
+                signal_type=signal_type,
+                reference_mode=ref_spec["mode"],
+                ref_spec=ref_spec,
+            )
+            if self.spatial_shield and signal_type == "eeg"
+            else None
+        )
+        self._dipole_shield = dipole_shield
         bb_bounds = (-4.0, 8.0) if signal_type == "meg" else (-4.0, 12.0)
         if self.broadband_pass:
             logger.info("Running broadband GEDAI pass...")
             broadband_model = Gedai(
                 engine=current_engine, spatial_shield=self.spatial_shield
             )
+            broadband_model._dipole_shield = dipole_shield
             broadband_model.fit_raw(
                 raw_fit,
                 picks="all",
@@ -738,6 +770,7 @@ class MultibandGedai:
                     n_pc=n_pc,
                     engine=current_engine,
                     smoothing_window=resolved_smooth,
+                    dipole_shield=dipole_shield,
                 )
                 for item in items
             ]
@@ -759,6 +792,7 @@ class MultibandGedai:
                     n_pc=n_pc,
                     engine=current_engine,
                     smoothing_window=resolved_smooth,
+                    dipole_shield=dipole_shield,
                 )
                 for item in items
             )
@@ -814,6 +848,7 @@ class MultibandGedai:
         n_pc="auto",
         engine=None,
         smoothing_window=None,
+        dipole_shield=None,
     ):
         """Fit a single wavelet band model."""
         current_engine = ensure_engine(engine) if engine is not None else self.engine
@@ -841,8 +876,9 @@ class MultibandGedai:
         max_thresh = 8.0 if signal_type == "meg" else 12.0
         band_bounds = (min_thresh, max_thresh)
 
-        model = Gedai(engine=current_engine)
+        model = Gedai(engine=current_engine, spatial_shield=self.spatial_shield)
         model._is_wavelet_band = True
+        model._dipole_shield = dipole_shield
         if smoothing_window is not None:
             model._fit_continuous_band_array(
                 band_data,
@@ -1266,6 +1302,12 @@ class MultibandGedai:
         enable_shield = getattr(self, "spatial_shield", True) and (
             sig_type in ("eeg", "meg")
         )
+        wf_model = wavelet_fit["model"]
+        band_dipole_shield = (
+            getattr(wf_model, "_dipole_shield", None)
+            if wf_model is not None
+            else getattr(self, "_dipole_shield", None)
+        )
         clean_band, noise_band = _clean_continuous_dual_stream(
             band_data,
             sfreq=sfreq,
@@ -1276,6 +1318,7 @@ class MultibandGedai:
             engine=current_engine,
             spatial_shield=enable_shield,
             signal_type=sig_type,
+            dipole_shield=band_dipole_shield,
         )
         if not compute_metrics:
             return clean_band, 0.0, 0.0

@@ -163,6 +163,7 @@ def clean_epochs_batched_torch(
     threshold: float | np.ndarray | None = None,
     spatial_shield: bool = True,
     signal_type: str = "eeg",
+    dipole_shield: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Process all epochs in a single batched tensor pass on PyTorch CPU.
 
@@ -245,7 +246,18 @@ def clean_epochs_batched_torch(
         )
 
         ref_u_np = b_u.cpu().numpy()
-        v6, v9 = precompute_spatial_shield_bases(ref_u_np)
+        active_dipole_shield = (
+            dipole_shield
+            if isinstance(dipole_shield, dict)
+            and "Q_cortex_flat" in dipole_shield
+            and dipole_shield["Q_cortex_flat"].shape[0] == n_ch
+            else None
+        )
+        if active_dipole_shield is not None:
+            v6 = active_dipole_shield["V_r90"]
+            v9 = active_dipole_shield["V_r95"]
+        else:
+            v6, v9 = precompute_spatial_shield_bases(ref_u_np)
         bad_ep_indices = torch.nonzero(bad_mask.any(dim=1), as_tuple=False).flatten().tolist()
         ep_u_np = x_u.cpu().numpy()
         artefact_u_np = np.zeros_like(ep_u_np, dtype=np.float64)
@@ -264,6 +276,7 @@ def clean_epochs_batched_torch(
                     v6=v6,
                     v9=v9,
                     enable_spatial_shield=True,
+                    dipole_shield=active_dipole_shield,
                 )
         artefact_np = artefact_u_np * amp_scale
         cleaned_np = np.asarray(epochs_data, dtype=np.float64) - artefact_np
@@ -293,6 +306,7 @@ def clean_continuous_stream_torch(
     cosine_weights: np.ndarray | None = None,
     spatial_shield: bool = True,
     signal_type: str = "eeg",
+    dipole_shield: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Clean segmented continuous stream in PyTorch with cosine windowing.
 
@@ -319,6 +333,7 @@ def clean_continuous_stream_torch(
         threshold=threshold,
         spatial_shield=spatial_shield,
         signal_type=signal_type,
+        dipole_shield=dipole_shield,
     )
 
     clean_t = torch.from_numpy(clean).to(torch.float64)

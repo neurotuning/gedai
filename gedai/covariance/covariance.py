@@ -626,6 +626,7 @@ def _resolve_reference_and_cov(
             "rest_operator": None,
             "required_indices": [],
             "required_channels": [],
+            "gain_full": None,
         }
         if isinstance(reference_cov, mne.Forward):
             cov = compute_covariance_from_forward(reference_cov)
@@ -642,6 +643,7 @@ def _resolve_reference_and_cov(
         return _pick_cov(cov_default, ch_names, info=info), spec
 
     spec = _create_reference_spec(info, reference=reference)
+    spec["gain_full"] = None
     mode_low = spec["mode"].lower()
 
     if isinstance(reference_cov, str):
@@ -652,6 +654,7 @@ def _resolve_reference_and_cov(
             else:
                 g_raw = project_leadfield_dipole(info, use_avgref=False)
                 g_ref, spec = _apply_leadfield_reference(g_raw, spec)
+            spec["gain_full"] = g_ref
             return _cov_from_gain(g_ref, ch_names, bads), spec
 
         if norm != "leadfield":
@@ -665,10 +668,12 @@ def _resolve_reference_and_cov(
         matched = _match_template_labels(ch_names, cache["elec_names"])
         if all(j >= 0 for j in matched):
             if mode_low == "average":
+                spec["gain_full"] = cache["gain_av"][matched, :]
                 cov_fif = _ensure_cov("leadfield")
                 return _pick_cov(cov_fif, ch_names, info=info), spec
             g_raw = cache["gain_raw"][matched, :]
             g_ref, spec = _apply_leadfield_reference(g_raw, spec)
+            spec["gain_full"] = g_ref
             return _cov_from_gain(g_ref, ch_names, bads), spec
 
         if _has_valid_3d_locations(info):
@@ -683,6 +688,7 @@ def _resolve_reference_and_cov(
             else:
                 g_raw = project_leadfield_dipole(info, use_avgref=False)
                 g_ref, spec = _apply_leadfield_reference(g_raw, spec)
+            spec["gain_full"] = g_ref
             return _cov_from_gain(g_ref, ch_names, bads), spec
 
         # Raise the standard informative channel-mismatch error
@@ -703,6 +709,7 @@ def _resolve_reference_and_cov(
             g_ref, spec = _apply_leadfield_reference(
                 g_raw, spec, forward_gain=fwd_gain, forward_names=fwd_names
             )
+            spec["gain_full"] = g_ref
             cov_picked = _cov_from_gain(g_ref, ch_names, bads)
         return cov_picked, spec
 

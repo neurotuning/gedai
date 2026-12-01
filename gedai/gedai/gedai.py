@@ -33,6 +33,7 @@ from ..metrics.enova import (
     compute_enova_per_epoch,
 )
 from ._shield import (
+    build_dipole_shield,
     precompute_spatial_shield_bases,
     reconstruct_epoch_artifact_with_shield,
     shrink_epoch_covariance,
@@ -264,6 +265,7 @@ class Gedai:
         self._reference_cov_arg = "leadfield"
         self._smoothing_window = None
         self._noise_multiplier_override = None
+        self._dipole_shield = None
 
     def _clone_unfitted(self):
         """Return an unfitted clone with the same initialization settings."""
@@ -398,6 +400,15 @@ class Gedai:
         reference_cov_arr = cov.data.copy()
 
         signal_type = _detect_signal_type(epochs_fit.info)
+        if self._dipole_shield is None and self.spatial_shield and signal_type == "eeg":
+            self._dipole_shield = build_dipole_shield(
+                ref_spec.get("gain_full"),
+                epochs_fit.info,
+                cov.data,
+                signal_type=signal_type,
+                reference_mode=ref_spec["mode"],
+                ref_spec=ref_spec,
+            )
 
         # Scale reference_cov to match data covariance trace so GEVD
         # eigenvalues and SENSAI thresholds are invariant to input units
@@ -685,6 +696,20 @@ class Gedai:
             logger.info(
                 "Aligned leadfield to external recording reference '%s'.",
                 ref_spec.get("external_ref_label", ""),
+            )
+
+        if (
+            self._dipole_shield is None
+            and self.spatial_shield
+            and _detect_signal_type(raw_fit.info) == "eeg"
+        ):
+            self._dipole_shield = build_dipole_shield(
+                ref_spec.get("gain_full"),
+                raw_fit.info,
+                cov.data,
+                signal_type="eeg",
+                reference_mode=ref_spec["mode"],
+                ref_spec=ref_spec,
             )
 
         # Enforce at least k*C samples to avoid rank deficiency and
@@ -1205,6 +1230,13 @@ class Gedai:
         enable_shield = getattr(self, "spatial_shield", True) and (
             sig_type in ("eeg", "meg")
         )
+        dipole_shield = (
+            self._dipole_shield
+            if enable_shield
+            and isinstance(self._dipole_shield, dict)
+            and self._dipole_shield["Q_cortex_flat"].shape[0] == reference_cov.shape[0]
+            else None
+        )
         resolved_engine = ensure_engine(engine) if engine is not None else self.engine
         if resolved_engine == "torch":
             cleaned_epochs_data, _ = clean_epochs_batched_torch(
@@ -1213,14 +1245,16 @@ class Gedai:
                 threshold=threshold,
                 spatial_shield=enable_shield,
                 signal_type=sig_type,
+                dipole_shield=dipole_shield,
             )
         elif n_jobs == 1:
             use_shield = enable_shield and (reference_cov.shape[0] >= 8)
-            v6, v9 = (
-                precompute_spatial_shield_bases(reference_cov)
-                if use_shield
-                else (None, None)
-            )
+            if use_shield and dipole_shield is not None:
+                v6, v9 = dipole_shield["V_r90"], dipole_shield["V_r95"]
+            elif use_shield:
+                v6, v9 = precompute_spatial_shield_bases(reference_cov)
+            else:
+                v6, v9 = None, None
             for e, epoch_data in enumerate(data):
                 if use_shield:
                     cleaned_epochs_data[e] = _process_single_epoch(
@@ -1230,6 +1264,7 @@ class Gedai:
                         spatial_shield=True,
                         v6=v6,
                         v9=v9,
+                        dipole_shield=dipole_shield,
                     )
                 else:
                     cleaned_epochs_data[e] = _process_single_epoch(
@@ -1239,11 +1274,12 @@ class Gedai:
                     )
         else:
             use_shield = enable_shield and (reference_cov.shape[0] >= 8)
-            v6, v9 = (
-                precompute_spatial_shield_bases(reference_cov)
-                if use_shield
-                else (None, None)
-            )
+            if use_shield and dipole_shield is not None:
+                v6, v9 = dipole_shield["V_r90"], dipole_shield["V_r95"]
+            elif use_shield:
+                v6, v9 = precompute_spatial_shield_bases(reference_cov)
+            else:
+                v6, v9 = None, None
             parallel, p_fun, _ = parallel_func(
                 _process_single_epoch, n_jobs, total=len(data), verbose=verbose
             )
@@ -1255,6 +1291,7 @@ class Gedai:
                     spatial_shield=True,
                     v6=v6,
                     v9=v9,
+                    dipole_shield=dipole_shield,
                 )
                 if use_shield
                 else p_fun(
@@ -1409,6 +1446,7 @@ class Gedai:
             engine=current_engine,
             spatial_shield=enable_shield,
             signal_type=sig_type,
+            dipole_shield=self._dipole_shield,
         )
 
         enova_ep = None
@@ -1636,6 +1674,7 @@ def _process_single_epoch(
     spatial_shield: bool = True,
     v6: np.ndarray | None = None,
     v9: np.ndarray | None = None,
+    dipole_shield: dict | None = None,
 ):
     """Process a single epoch for cleaning using direct reference covariance projection.
 
@@ -1687,6 +1726,7 @@ def _process_single_epoch(
         v6=v6,
         v9=v9,
         enable_spatial_shield=bool(spatial_shield),
+        dipole_shield=dipole_shield,
     )
     return ep_d - artefact_u * amp_scale
 
@@ -1701,6 +1741,7 @@ def _clean_continuous_dual_stream(
     threshold_stream2: np.ndarray | None = None,
     spatial_shield: bool = True,
     signal_type: str = "eeg",
+    dipole_shield: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Clean continuous multi-channel data using dual-stream epoching with 50% shift.
 
@@ -1771,9 +1812,19 @@ def _clean_continuous_dual_stream(
         and (str(signal_type).lower() in ("eeg", "meg"))
         and (n_ch >= 8)
     )
-    v6, v9 = (
-        precompute_spatial_shield_bases(reference_cov) if enable_shield else (None, None)
+    active_dipole_shield = (
+        dipole_shield
+        if enable_shield
+        and isinstance(dipole_shield, dict)
+        and dipole_shield["Q_cortex_flat"].shape[0] == n_ch
+        else None
     )
+    if enable_shield and active_dipole_shield is not None:
+        v6, v9 = active_dipole_shield["V_r90"], active_dipole_shield["V_r95"]
+    elif enable_shield:
+        v6, v9 = precompute_spatial_shield_bases(reference_cov)
+    else:
+        v6, v9 = None, None
 
     def _process_stream(stream, stream_thresh):
         if resolved_engine == "torch":
@@ -1784,6 +1835,7 @@ def _clean_continuous_dual_stream(
                 cosine_weights=cw,
                 spatial_shield=enable_shield,
                 signal_type=signal_type,
+                dipole_shield=active_dipole_shield,
             )
         n_ep = len(stream)
         thresh_arr = np.asarray(stream_thresh, dtype=np.float64)
@@ -1801,6 +1853,7 @@ def _clean_continuous_dual_stream(
                 spatial_shield=enable_shield,
                 v6=v6,
                 v9=v9,
+                dipole_shield=active_dipole_shield,
             )
             n = ep - c
             if i == 0:

@@ -39,6 +39,7 @@ from ..wavelet.transform import (
     compute_wavelet_level,
 )
 from ._band_z3 import compute_band_z3_scales
+from ._shield import build_dipole_shield
 from .gedai import (
     Gedai,
     _check_bad_epoch_threshold,
@@ -212,6 +213,7 @@ class AdaptiveMultibandGedai:
         self._ref_spec = None
         self._reference_cov_arg = "leadfield"
         self._smoothing_window = None
+        self._dipole_shield = None
 
     def _clone_unfitted(self):
         """Return an unfitted clone with the same initialization settings."""
@@ -420,6 +422,19 @@ class AdaptiveMultibandGedai:
 
         # Continuous band-local Z3 & subspace adaptation (GEDAI_compute_band_z3_scales)
         signal_type = _detect_signal_type(raw_fit.info)
+        dipole_shield = (
+            build_dipole_shield(
+                ref_spec.get("gain_full"),
+                raw_fit.info,
+                cov.data,
+                signal_type=signal_type,
+                reference_mode=ref_spec["mode"],
+                ref_spec=ref_spec,
+            )
+            if self.spatial_shield and signal_type == "eeg"
+            else None
+        )
+        self._dipole_shield = dipole_shield
         band_z3_info = (
             compute_band_z3_scales(
                 raw_fit.get_data(verbose=False),
@@ -456,6 +471,7 @@ class AdaptiveMultibandGedai:
                 engine=current_engine, spatial_shield=self.spatial_shield
             )
             broadband_model._noise_multiplier_override = bb_nm_override
+            broadband_model._dipole_shield = dipole_shield
             broadband_model.fit_raw(
                 raw_fit,
                 picks="all",
@@ -518,6 +534,7 @@ class AdaptiveMultibandGedai:
                     smoothing_window=resolved_smooth,
                     nm_override=_band_nm(p),
                     precomputed_band_data=_band_cached(p),
+                    dipole_shield=dipole_shield,
                 )
                 for p in wavelet_parameters
             ]
@@ -539,6 +556,7 @@ class AdaptiveMultibandGedai:
                     smoothing_window=resolved_smooth,
                     nm_override=_band_nm(p),
                     precomputed_band_data=_band_cached(p),
+                    dipole_shield=dipole_shield,
                 )
                 for p in wavelet_parameters
             )
@@ -613,6 +631,7 @@ class AdaptiveMultibandGedai:
         smoothing_window=None,
         nm_override=None,
         precomputed_band_data=None,
+        dipole_shield=None,
     ):
         """Fit a single adaptive wavelet band model."""
         current_engine = ensure_engine(engine) if engine is not None else self.engine
@@ -659,6 +678,7 @@ class AdaptiveMultibandGedai:
         model = Gedai(engine=current_engine, spatial_shield=self.spatial_shield)
         model._is_wavelet_band = True
         model._noise_multiplier_override = nm_override
+        model._dipole_shield = dipole_shield
         if smoothing_window is not None:
             model._fit_continuous_band_array(
                 band_data,
@@ -950,6 +970,11 @@ class AdaptiveMultibandGedai:
         enable_shield = getattr(self, "spatial_shield", True) and (
             sig_type in ("eeg", "meg")
         )
+        band_dipole_shield = (
+            getattr(wf_model, "_dipole_shield", None)
+            if wf_model is not None
+            else getattr(self, "_dipole_shield", None)
+        )
         clean_band, noise_band = _clean_continuous_dual_stream(
             band_data,
             sfreq=sfreq,
@@ -960,6 +985,7 @@ class AdaptiveMultibandGedai:
             engine=current_engine,
             spatial_shield=enable_shield,
             signal_type=sig_type,
+            dipole_shield=band_dipole_shield,
         )
         if not compute_metrics:
             return clean_band, 0.0, 0.0
